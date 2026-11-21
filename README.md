@@ -1,0 +1,36 @@
+# Window Layouts
+
+A free, standalone macOS menu bar app for arranging windows and recalling multi-app workspaces. Requires macOS 13 or later. Layouts stay on your Mac.
+
+## Use it
+
+1. Open **Window Layouts**. Click **Open Accessibility Settings…** and enable **Window Layouts** in **System Settings → Privacy & Security → Accessibility**. If the app is missing, use the + button to add it from its installed location.
+2. Focus a window. Click the split-rectangle icon in the menu bar to snap it to a half, quarter or third, maximize or center it, move it to another display, or restore its last position. **Choose Grid Region…** lets you drag across a 6 × 4 grid for custom placement.
+3. Arrange the windows you want to reuse, then choose **Save Current Layout…**. Select the windows to include and give the layout a name. Click its name under **Workspace Layouts** to apply it again. Under **Manage Layouts** you can update, rename or delete it.
+
+| Hold Control + Option + Command, then press | Action |
+| --- | --- |
+| ← or → | Left half or right half |
+| ↑ | Maximize |
+| ↓ | Restore the focused window’s previous frame |
+| G | Choose a grid region |
+| Space | Open the menu, including saved layouts |
+
+A shortcut already claimed by another app may be unavailable. The menu shows the registered shortcuts. The window layout guide is available from the menu or by opening the app again in Finder.
+
+## How layouts work
+
+Window Layouts saves the selected windows’ app IDs, titles, order within each app, display IDs and relative frames in a JSON file in the user’s Application Support folder. It uses macOS Accessibility to move and resize windows. The app matches open windows by title first, then by order within the same app. Reopen the apps and documents you want before applying a layout. Capture and restore work with visible, movable, resizable standard windows on the current desktop. Unavailable windows are skipped and the result is reported.
+
+Saved positions adapt to display size and the space left by the Dock and menu bar. If a saved display is disconnected, its windows go to the primary display. Applications may enforce a minimum window size. The single-window Restore command remembers the last change made by Window Layouts in this session.
+
+## Build and check
+
+With Xcode Command Line Tools installed, run:
+
+```sh
+./build.sh
+"build/Window Layouts.app/Contents/MacOS/WindowLayouts" --self-test
+```
+
+The build produces a locally signed app and a ZIP for the build Mac’s architecture in `build/`. Unzip it in your Applications folder for a stable installation. The code uses Apple's system frameworks and builds without downloading dependencies.

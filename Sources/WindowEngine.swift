@@ -1,0 +1,393 @@
+import AppKit
+import ApplicationServices
+
+enum SnapPosition: String, CaseIterable {
+    case left, right, top, bottom, topLeft, topRight, bottomLeft, bottomRight
+    case leftThird, centerThird, rightThird, leftTwoThirds, rightTwoThirds
+    case maximize, center, previousDisplay, nextDisplay, restore
+
+    var title: String {
+        switch self {
+        case .left: return "Left Half"
+        case .right: return "Right Half"
+        case .top: return "Top Half"
+        case .bottom: return "Bottom Half"
+        case .topLeft: return "Top Left Quarter"
+        case .topRight: return "Top Right Quarter"
+        case .bottomLeft: return "Bottom Left Quarter"
+        case .bottomRight: return "Bottom Right Quarter"
+        case .leftThird: return "Left Third"
+        case .centerThird: return "Center Third"
+        case .rightThird: return "Right Third"
+        case .leftTwoThirds: return "Left Two Thirds"
+        case .rightTwoThirds: return "Right Two Thirds"
+        case .maximize: return "Maximize"
+        case .center: return "Center"
+        case .previousDisplay: return "Previous Display"
+        case .nextDisplay: return "Next Display"
+        case .restore: return "Restore"
+        }
+    }
+}
+
+// All geometry here uses Accessibility coordinates: the origin is at the top left.
+enum WindowGeometry {
+    static func frame(for position: SnapPosition, in workArea: CGRect, current: CGRect) -> CGRect? {
+        let fractions: (CGFloat, CGFloat, CGFloat, CGFloat)
+        switch position {
+        case .left: fractions = (0, 0, 0.5, 1)
+        case .right: fractions = (0.5, 0, 1, 1)
+        case .top: fractions = (0, 0, 1, 0.5)
+        case .bottom: fractions = (0, 0.5, 1, 1)
+        case .topLeft: fractions = (0, 0, 0.5, 0.5)
+        case .topRight: fractions = (0.5, 0, 1, 0.5)
+        case .bottomLeft: fractions = (0, 0.5, 0.5, 1)
+        case .bottomRight: fractions = (0.5, 0.5, 1, 1)
+        case .leftThird: fractions = (0, 0, 1/3, 1)
+        case .centerThird: fractions = (1/3, 0, 2/3, 1)
+        case .rightThird: fractions = (2/3, 0, 1, 1)
+        case .leftTwoThirds: fractions = (0, 0, 2/3, 1)
+        case .rightTwoThirds: fractions = (1/3, 0, 1, 1)
+        case .maximize: return workArea
+        case .center:
+            let size = CGSize(width: min(current.width, workArea.width), height: min(current.height, workArea.height))
+            return CGRect(x: (workArea.midX - size.width/2).rounded(),
+                          y: (workArea.midY - size.height/2).rounded(), width: size.width, height: size.height)
+        case .previousDisplay, .nextDisplay, .restore: return nil
+        }
+        let x = (workArea.width * fractions.0).rounded()
+        let y = (workArea.height * fractions.1).rounded()
+        return CGRect(x: workArea.minX + x, y: workArea.minY + y,
+                      width: (workArea.width * fractions.2).rounded() - x,
+                      height: (workArea.height * fractions.3).rounded() - y)
+    }
+
+    static func relative(_ frame: CGRect, to area: CGRect) -> CGRect {
+        CGRect(x: (frame.minX-area.minX)/area.width, y: (frame.minY-area.minY)/area.height,
+               width: frame.width/area.width, height: frame.height/area.height)
+    }
+
+    static func project(_ relative: CGRect, into area: CGRect) -> CGRect? {
+        guard [relative.origin.x, relative.origin.y, relative.size.width, relative.size.height].allSatisfy({ $0.isFinite }),
+              relative.size.width > 0, relative.size.height > 0 else { return nil }
+        let w = min(area.width, max(1, (area.width * relative.width).rounded()))
+        let h = min(area.height, max(1, (area.height * relative.height).rounded()))
+        return CGRect(x: area.minX + min(area.width-w, max(0, (area.width * relative.origin.x).rounded())),
+                      y: area.minY + min(area.height-h, max(0, (area.height * relative.origin.y).rounded())), width: w, height: h)
+    }
+}
+
+struct SavedWindow: Codable {
+    let bundleID: String
+    let title: String
+    let ordinal: Int
+    let displayID: String
+    let relativeFrame: CGRect
+}
+
+private struct EngineError: LocalizedError {
+    let errorDescription: String?
+    init(_ description: String) { errorDescription = description }
+}
+
+private struct Monitor {
+    let id: String
+    let workArea: CGRect
+    let primary: Bool
+
+    static func connected() -> [Monitor] {
+        let primaryID = CGMainDisplayID()
+        let primaryHeight = CGDisplayBounds(primaryID).height
+        return NSScreen.screens.compactMap { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            let display = CGDirectDisplayID(number.uint32Value)
+            let visible = screen.visibleFrame
+            guard visible.width > 0, visible.height > 0 else { return nil }
+            let id = CGDisplayCreateUUIDFromDisplayID(display).map {
+                CFUUIDCreateString(nil, $0.takeRetainedValue()) as String
+            } ?? String(display)
+            return Monitor(id: id, workArea: CGRect(x: visible.minX, y: primaryHeight-visible.maxY,
+                                                     width: visible.width, height: visible.height), primary: display == primaryID)
+        }.sorted { ($0.workArea.minX, $0.workArea.minY) < ($1.workArea.minX, $1.workArea.minY) }
+    }
+
+    static func index(for window: CGRect, in monitors: [Monitor]) -> Int? {
+        func score(_ monitor: Monitor) -> (CGFloat, CGFloat) {
+            let intersection = monitor.workArea.intersection(window)
+            let area = intersection.isNull ? 0 : intersection.width * intersection.height
+            let dx = monitor.workArea.midX-window.midX, dy = monitor.workArea.midY-window.midY
+            return (area, -(dx*dx + dy*dy))
+        }
+        return monitors.indices.max { score(monitors[$0]) < score(monitors[$1]) }
+    }
+}
+
+final class WindowEngine {
+    private var previousFrames: [(window: AXUIElement, frame: CGRect)] = []
+    private var lastApp: NSRunningApplication?
+    private var activationObserver: NSObjectProtocol?
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
+
+    private let onlyPID: pid_t?
+    private let messagingTimeout: Float = 0.5
+
+    init(onlyPID: pid_t? = nil) {
+        self.onlyPID = onlyPID
+        guard onlyPID == nil else { return }
+        let workspace = NSWorkspace.shared
+        remember(workspace.frontmostApplication)
+        activationObserver = workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notice in
+            self?.remember(notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+        }
+    }
+
+    deinit {
+        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
+    }
+
+    private func remember(_ app: NSRunningApplication?) {
+        if let app, app.processIdentifier != ownPID, app.activationPolicy == .regular { lastApp = app }
+    }
+
+    func trusted(prompt: Bool) -> Bool {
+        if !prompt { return AXIsProcessTrusted() }
+        return AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    private func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success ? result : nil
+    }
+
+    private func child(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        guard let result = value(element, attribute), CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
+        let element = result as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, messagingTimeout)
+        return element
+    }
+
+    private func settable(_ window: AXUIElement, _ attribute: String) -> Bool {
+        var result = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(window, attribute as CFString, &result) == .success && result.boolValue
+    }
+
+    private func frame(_ window: AXUIElement) -> CGRect? {
+        guard let position = value(window, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = value(window, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var p = CGPoint.zero, s = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &p), AXValueGetValue(size as! AXValue, .cgSize, &s),
+              s.width > 0, s.height > 0 else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+
+    private func targetApplication() throws -> NSRunningApplication {
+        if let onlyPID {
+            guard let app = NSRunningApplication(processIdentifier: onlyPID), !app.isTerminated else {
+                throw EngineError("The test application is unavailable.")
+            }
+            return app
+        }
+        remember(NSWorkspace.shared.frontmostApplication)
+        if lastApp == nil || lastApp?.isTerminated == true {
+            // On first launch the menu or welcome panel may already be frontmost.
+            let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] ?? []
+            for row in rows where row[kCGWindowLayer as String] as? Int == 0 {
+                guard let pid = row[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
+                      let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular else { continue }
+                remember(app)
+                break
+            }
+        }
+        guard let app = lastApp, !app.isTerminated else { throw EngineError("Focus an application window first.") }
+        return app
+    }
+
+    private func appElement(_ app: NSRunningApplication) -> AXUIElement {
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, messagingTimeout)
+        return element
+    }
+
+    private func focusedWindow() throws -> AXUIElement {
+        let app = try targetApplication()
+        let element = appElement(app)
+        guard let window = child(element, kAXFocusedWindowAttribute) ?? child(element, kAXMainWindowAttribute) else {
+            throw EngineError("Focus a window in \(app.localizedName ?? "the application") first.")
+        }
+        guard value(window, "AXFullScreen") as? Bool != true else {
+            throw EngineError("Exit full screen before arranging this window.")
+        }
+        return window
+    }
+
+    private func forget(_ window: AXUIElement) { previousFrames.removeAll { CFEqual($0.window, window) } }
+
+    private func move(_ window: AXUIElement, from before: CGRect, to target: CGRect) throws {
+        if before == target { return }
+        let resize = before.size != target.size
+        guard settable(window, kAXPositionAttribute), !resize || settable(window, kAXSizeAttribute) else {
+            throw EngineError("This application does not allow that window to move or resize.")
+        }
+        func writePoint(_ point: CGPoint) -> AXError {
+            var point = point
+            guard let boxed = AXValueCreate(.cgPoint, &point) else { return .illegalArgument }
+            return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, boxed)
+        }
+        func writeSize(_ size: CGSize) -> AXError {
+            var size = size
+            guard let boxed = AXValueCreate(.cgSize, &size) else { return .illegalArgument }
+            return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, boxed)
+        }
+        // Move to the destination display before sizing, then re-anchor after the app constrains its size.
+        guard writePoint(target.origin) == .success else { throw EngineError("The application could not move this window.") }
+        if (resize && writeSize(target.size) != .success) || writePoint(target.origin) != .success {
+            _ = writePoint(before.origin)
+            if resize { _ = writeSize(before.size) }
+            _ = writePoint(before.origin)
+            throw EngineError("The application could not apply this window size or position.")
+        }
+        forget(window)
+        previousFrames.append((window, before))
+        if previousFrames.count > 200 { previousFrames.removeFirst() }
+    }
+
+    func snap(_ position: SnapPosition) throws {
+        guard trusted(prompt: false) else { throw EngineError("Allow Accessibility access in System Settings to arrange windows.") }
+        let window = try focusedWindow()
+        guard let current = frame(window) else { throw EngineError("The focused window has no readable frame.") }
+        if position == .restore {
+            guard let saved = previousFrames.last(where: { CFEqual($0.window, window) }) else {
+                throw EngineError("There is no previous position for this window.")
+            }
+            try move(window, from: current, to: saved.frame)
+            forget(window)
+            return
+        }
+        let monitors = Monitor.connected()
+        guard let index = Monitor.index(for: current, in: monitors) else { throw EngineError("No display is available.") }
+        let area = monitors[index].workArea
+        if let target = WindowGeometry.frame(for: position, in: area, current: current) {
+            try move(window, from: current, to: target)
+        } else {
+            guard monitors.count > 1 else { throw EngineError("Connect a second display to use this command.") }
+            let next = (index + monitors.count + (position == .nextDisplay ? 1 : -1)) % monitors.count
+            if let target = WindowGeometry.project(WindowGeometry.relative(current, to: area), into: monitors[next].workArea) {
+                try move(window, from: current, to: target)
+            }
+        }
+    }
+
+    func snapRegion(_ region: CGRect) throws {
+        guard trusted(prompt: false) else { throw EngineError("Allow Accessibility access in System Settings to arrange windows.") }
+        let window = try focusedWindow()
+        guard let current = frame(window) else { throw EngineError("The focused window has no readable frame.") }
+        let monitors = Monitor.connected()
+        guard let index = Monitor.index(for: current, in: monitors),
+              region.origin.x >= 0, region.origin.y >= 0, region.maxX <= 1.000001, region.maxY <= 1.000001,
+              let target = WindowGeometry.project(region, into: monitors[index].workArea) else {
+            throw EngineError("Select a region inside the display.")
+        }
+        try move(window, from: current, to: target)
+    }
+
+    private struct Candidate {
+        let element: AXUIElement
+        let frame: CGRect
+        let title: String
+    }
+
+    // Quartz supplies visible owner PIDs and bounds without window titles or Screen Recording access.
+    private func visibleBounds() -> [pid_t: [CGRect]] {
+        let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        var byPID: [pid_t: [CGRect]] = [:]
+        for entry in entries {
+            guard let pid = entry[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
+                  onlyPID == nil || pid == onlyPID,
+                  entry[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds) else { continue }
+            byPID[pid, default: []].append(rect)
+        }
+        return byPID
+    }
+
+    private func candidates(app: NSRunningApplication, visible: [CGRect]) -> [Candidate] {
+        guard !visible.isEmpty, !app.isHidden, app.activationPolicy == .regular else { return [] }
+        let element = appElement(app)
+        guard let windows = value(element, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
+        return windows.compactMap { window in
+            AXUIElementSetMessagingTimeout(window, messagingTimeout)
+            guard value(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+                  value(window, kAXMinimizedAttribute) as? Bool != true,
+                  value(window, "AXFullScreen") as? Bool != true,
+                  let frame = frame(window), visible.contains(where: {
+                      abs($0.minX-frame.minX) < 2 && abs($0.minY-frame.minY) < 2 &&
+                      abs($0.width-frame.width) < 2 && abs($0.height-frame.height) < 2
+                  }), settable(window, kAXPositionAttribute), settable(window, kAXSizeAttribute) else { return nil }
+            return Candidate(element: window, frame: frame, title: value(window, kAXTitleAttribute) as? String ?? "")
+        }
+    }
+
+    private func openWindows() -> [String: [Candidate]] {
+        let visible = visibleBounds()
+        var result: [String: [Candidate]] = [:]
+        let applications: [NSRunningApplication]
+        if let onlyPID {
+            applications = NSRunningApplication(processIdentifier: onlyPID).map { [$0] } ?? []
+        } else {
+            applications = NSWorkspace.shared.runningApplications.sorted { $0.processIdentifier < $1.processIdentifier }
+        }
+        for app in applications {
+            guard let bundle = app.bundleIdentifier, let frames = visible[app.processIdentifier] else { continue }
+            result[bundle, default: []] += candidates(app: app, visible: frames)
+        }
+        return result
+    }
+
+    func capture() -> [SavedWindow] {
+        guard trusted(prompt: false) else { return [] }
+        let monitors = Monitor.connected(), apps = openWindows()
+        return apps.keys.sorted().flatMap { bundle in
+            (apps[bundle] ?? []).enumerated().compactMap { ordinal, candidate in
+                guard let i = Monitor.index(for: candidate.frame, in: monitors) else { return nil }
+                return SavedWindow(bundleID: bundle, title: candidate.title, ordinal: ordinal, displayID: monitors[i].id,
+                                   relativeFrame: WindowGeometry.relative(candidate.frame, to: monitors[i].workArea))
+            }
+        }
+    }
+
+    func apply(_ windows: [SavedWindow]) -> (applied: Int, skipped: Int) {
+        guard trusted(prompt: false) else { return (0, windows.count) }
+        let monitors = Monitor.connected(), apps = openWindows()
+        var applied = 0
+        for (bundle, group) in Dictionary(grouping: windows, by: \.bundleID) {
+            guard let candidates = apps[bundle] else { continue }
+            var available = Set(candidates.indices), assignments: [Int: Int] = [:]
+            // Reserve exact title matches before ordinal fallback can consume another document's window.
+            for (i, saved) in group.enumerated() where !saved.title.isEmpty {
+                let matches = available.filter { candidates[$0].title == saved.title }
+                if let j = matches.contains(saved.ordinal) ? saved.ordinal : matches.min() {
+                    assignments[i] = j
+                    available.remove(j)
+                }
+            }
+            for (i, saved) in group.enumerated() {
+                let j: Int
+                if let exact = assignments[i] { j = exact }
+                else if available.remove(saved.ordinal) != nil { j = saved.ordinal }
+                else { continue }
+                guard let monitor = monitors.first(where: { $0.id == saved.displayID }) ?? monitors.first(where: \.primary),
+                      let target = WindowGeometry.project(saved.relativeFrame, into: monitor.workArea) else { continue }
+                do {
+                    try move(candidates[j].element, from: candidates[j].frame, to: target)
+                    applied += 1
+                } catch { continue }
+            }
+        }
+        return (applied, windows.count-applied)
+    }
+}

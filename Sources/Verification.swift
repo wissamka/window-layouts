@@ -1,0 +1,251 @@
+import AppKit
+import ApplicationServices
+
+enum WindowVerification {
+    private struct VerificationFailure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    static func run(arguments: [String]) -> Int32 {
+        do {
+            let options = Array(arguments.dropFirst())
+            if options == ["--live-test"] {
+                guard AXIsProcessTrusted() else {
+                    print("Live verification skipped. Accessibility access is required; no test window was opened.")
+                    return 77
+                }
+                try verifyLivePlacement()
+                print("Passed live capture, snapping, grid placement, restore, and saved-layout application.")
+                return 0
+            }
+            if options.count == 2, options[0] == "--fixture-window" {
+                return runFixture(token: options[1])
+            }
+            guard options == ["--self-test"] else {
+                FileHandle.standardError.write(Data("Supported verification commands: --self-test and --live-test\n".utf8))
+                return 2
+            }
+            try verifyGeometry()
+            try verifyPersistence()
+            print("Passed window placement and saved-layout verification.")
+            return 0
+        } catch {
+            FileHandle.standardError.write(Data("Verification failed: \(error.localizedDescription)\n".utf8))
+            return 1
+        }
+    }
+
+    private static func require(
+        _ condition: @autoclosure () -> Bool,
+        _ message: @autoclosure () -> String
+    ) throws {
+        guard condition() else { throw VerificationFailure(message: message()) }
+    }
+
+    private static func verifyGeometry() throws {
+        // The secondary display is left of and above the primary, with an odd
+        // usable width/height so independent rounding could leave one-point gaps.
+        let display = CGRect(x: -1537, y: -239, width: 1537, height: 955)
+        let current = CGRect(x: -1330, y: 40, width: 600, height: 400)
+        func tiled(_ position: SnapPosition) throws -> CGRect {
+            guard let result = WindowGeometry.frame(for: position, in: display, current: current) else {
+                throw VerificationFailure(message: "\(position.title) returned no frame.")
+            }
+            try require(display.contains(result), "\(position.title) extended outside the visible display.")
+            return result
+        }
+        let rows: [[SnapPosition]] = [
+            [.left, .right], [.leftThird, .centerThird, .rightThird],
+            [.leftTwoThirds, .rightThird], [.leftThird, .rightTwoThirds]
+        ]
+        for row in rows {
+            var leftEdge = display.minX
+            for position in row {
+                let rect = try tiled(position)
+                try require(rect.minX == leftEdge && rect.minY == display.minY && rect.height == display.height,
+                            "\(position.title) left a gap or overlapped another tile.")
+                leftEdge = rect.maxX
+            }
+            try require(leftEdge == display.maxX, "Horizontal tiles did not cover the display.")
+        }
+        let left = try tiled(.left), right = try tiled(.right)
+        try require(abs(left.width - right.width) <= 1, "Halves had unequal widths.")
+        let thirds = try [SnapPosition.leftThird, .centerThird, .rightThird].map(tiled)
+        try require(thirds.allSatisfy { abs($0.width - display.width / 3) <= 1 }, "A third had the wrong width.")
+
+        let top = try tiled(.top), bottom = try tiled(.bottom)
+        try require(top.minY == display.minY && bottom.maxY == display.maxY && top.maxY == bottom.minY &&
+                    top.width == display.width && bottom.width == display.width && abs(top.height-bottom.height) <= 1,
+                    "Top and bottom halves did not cover the usable height equally.")
+        for (position, horizontal, vertical) in [(SnapPosition.topLeft, left, top), (.topRight, right, top),
+                                                  (.bottomLeft, left, bottom), (.bottomRight, right, bottom)] {
+            let quadrant = try tiled(position)
+            try require(quadrant == horizontal.intersection(vertical), "\(position.title) used the wrong corner.")
+        }
+        let centered = try tiled(.center)
+        try require(centered.size == current.size && abs(centered.midX-display.midX) <= 0.5 &&
+                    abs(centered.midY-display.midY) <= 0.5, "Center changed the size or used the wrong display origin.")
+        let maximized = try tiled(.maximize)
+        try require(maximized == display, "Maximize used a different frame from the visible display.")
+
+        let relative = WindowGeometry.relative(right, to: display)
+        try require(WindowGeometry.project(relative, into: display) == right, "A saved window changed after projection.")
+        let small = CGRect(x: 0, y: 25, width: 800, height: 600)
+        let expected = CGRect(x: 400, y: 25, width: 400, height: 600)
+        try require(WindowGeometry.project(relative, into: small) == expected, "Right half did not scale for a smaller display.")
+        try require(WindowGeometry.project(CGRect(x: -1, y: -2, width: 3, height: 4), into: small) == small,
+                    "An oversized off-screen layout was not brought into view.")
+        try require(WindowGeometry.project(.zero, into: small) == nil, "An empty saved frame was accepted.")
+    }
+
+    private static func verifyPersistence() throws {
+        let records = [
+            SavedWindow(bundleID: "test.editor", title: "Résumé ①", ordinal: 0, displayID: "secondary",
+                        relativeFrame: CGRect(x: 0, y: 0, width: 0.5, height: 1)),
+            SavedWindow(bundleID: "test.editor", title: "", ordinal: 1, displayID: "main",
+                        relativeFrame: CGRect(x: 0.5, y: 0.25, width: 0.5, height: 0.75))
+        ]
+        let restored = try JSONDecoder().decode([SavedWindow].self, from: JSONEncoder().encode(records))
+        try require(records.count == restored.count, "Saved windows disappeared after encoding.")
+        for (before, after) in zip(records, restored) {
+            try require(before.bundleID == after.bundleID && before.title == after.title &&
+                        before.ordinal == after.ordinal && before.displayID == after.displayID &&
+                        before.relativeFrame == after.relativeFrame, "A saved window lost its identity or position.")
+        }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("window-layout-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let url = temp.appendingPathComponent("layouts.json")
+        var library = try LayoutLibrary(url: url)
+        let saved = NamedLayout(id: UUID(), name: "Two documents", windows: records)
+        try library.write([saved])
+        let reopened = try LayoutLibrary(url: url)
+        try require(reopened.layouts.count == 1 && reopened.layouts[0].id == saved.id &&
+                    reopened.layouts[0].name == saved.name && reopened.layouts[0].windows.count == 2,
+                    "The named layout was not retained on disk.")
+        try library.write([])
+        let empty = try LayoutLibrary(url: url)
+        try require(empty.layouts.isEmpty, "A deleted layout reappeared.")
+        let invalid = Data("unreadable test data".utf8)
+        try invalid.write(to: url)
+        do {
+            _ = try LayoutLibrary(url: url)
+            throw VerificationFailure(message: "A corrupt library was silently accepted.")
+        } catch is DecodingError {
+            let contents = try Data(contentsOf: url)
+            try require(contents == invalid, "Loading a corrupt library modified it.")
+        }
+    }
+
+    private static func primaryScreen() -> NSScreen? {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        return NSScreen.screens.first { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == CGMainDisplayID() }
+    }
+
+    private static func runFixture(token: String) -> Int32 {
+        let environment = ProcessInfo.processInfo.environment
+        let parent = getppid()
+        guard UUID(uuidString: token) != nil, environment["WINDOW_LAYOUT_TEST_TOKEN"] == token,
+              environment["WINDOW_LAYOUT_TEST_PARENT"] == String(parent) else { return 2 }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        guard let area = primaryScreen()?.visibleFrame else { return 1 }
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = "Window Layouts verification " + token
+        window.isReleasedWhenClosed = false
+        window.setFrame(CGRect(x: area.minX + (area.width * 0.18).rounded(),
+                               y: area.minY + (area.height * 0.21).rounded(),
+                               width: (area.width * 0.38).rounded(),
+                               height: (area.height * 0.43).rounded()), display: false)
+        let deadline = ProcessInfo.processInfo.systemUptime + 60
+        let watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            if getppid() != parent || ProcessInfo.processInfo.systemUptime > deadline { app.terminate(nil) }
+        }
+        defer { watchdog.invalidate() }
+        DispatchQueue.main.async {
+            window.makeKeyAndOrderFront(nil)
+            app.activate(ignoringOtherApps: true)
+        }
+        withExtendedLifetime(window) { app.run() }
+        return 0
+    }
+
+    private static func verifyLivePlacement() throws {
+        guard let executable = Bundle.main.executableURL, let bundleID = Bundle.main.bundleIdentifier else {
+            throw VerificationFailure(message: "Run --live-test using the executable inside the built app bundle.")
+        }
+        let token = UUID().uuidString, expectedTitle = "Window Layouts verification " + token
+        let fixture = Process()
+        fixture.executableURL = executable
+        fixture.arguments = ["--fixture-window", token]
+        var environment = ProcessInfo.processInfo.environment
+        environment["WINDOW_LAYOUT_TEST_TOKEN"] = token
+        environment["WINDOW_LAYOUT_TEST_PARENT"] = String(getpid())
+        fixture.environment = environment
+        try fixture.run()
+        defer {
+            if fixture.isRunning { fixture.terminate() }
+            fixture.waitUntilExit()
+        }
+        let pid = fixture.processIdentifier, engine = WindowEngine(onlyPID: pid)
+        func waitFor(_ description: String, seconds: TimeInterval = 4, until: () -> Bool) throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + seconds
+            repeat {
+                try require(fixture.isRunning, "The disposable test window closed during \(description).")
+                if until() { return }
+                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            throw VerificationFailure(message: "Timed out waiting for \(description).")
+        }
+        // Query Quartz independently of the engine's AX reads, and accept only the
+        // single layer-zero window of the process this invocation just launched.
+        func observedFrame() -> CGRect? {
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] ?? []
+            let owned = list.filter {
+                ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+                ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
+            }
+            guard owned.count == 1, let bounds = owned[0][kCGWindowBounds as String] as? NSDictionary else { return nil }
+            return CGRect(dictionaryRepresentation: bounds)
+        }
+        func verifyFrame(_ expected: CGRect, _ action: String) throws {
+            try waitFor(action) {
+                guard let actual = observedFrame() else { return false }
+                return abs(actual.minX - expected.minX) <= 1 && abs(actual.minY - expected.minY) <= 1 &&
+                    abs(actual.width - expected.width) <= 1 && abs(actual.height - expected.height) <= 1
+            }
+        }
+        var original = [SavedWindow]()
+        try waitFor("the disposable window to become accessible", seconds: 10) {
+            original = engine.capture()
+            return original.count == 1 && original[0].bundleID == bundleID &&
+                original[0].title == expectedTitle && observedFrame() != nil
+        }
+        guard let before = observedFrame(), let screen = primaryScreen() else {
+            throw VerificationFailure(message: "The disposable window or its display became unavailable.")
+        }
+        let visible = screen.visibleFrame
+        let area = CGRect(x: visible.minX, y: CGDisplayBounds(CGMainDisplayID()).height - visible.maxY,
+                          width: visible.width, height: visible.height)
+        for position in [SnapPosition.left, .right, .maximize] {
+            guard let expected = WindowGeometry.frame(for: position, in: area, current: before) else {
+                throw VerificationFailure(message: "\(position.title) did not produce an expected frame.")
+            }
+            try engine.snap(position)
+            try verifyFrame(expected, position.title)
+        }
+        let region = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        try engine.snapRegion(region)
+        guard let expectedRegion = WindowGeometry.project(region, into: area) else {
+            throw VerificationFailure(message: "The test grid region was invalid.")
+        }
+        try verifyFrame(expectedRegion, "the selected grid region")
+        try engine.snap(.restore)
+        try verifyFrame(area, "Restore")
+        let result = engine.apply(original)
+        try require(result.applied == 1 && result.skipped == 0, "The test layout did not match exactly one window.")
+        try verifyFrame(before, "layout application")
+    }
+}
