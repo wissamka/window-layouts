@@ -15,8 +15,9 @@ enum WindowVerification {
                     print("Live verification skipped. Accessibility access is required; no test window was opened.")
                     return 77
                 }
-                try verifyLivePlacement()
-                print("Passed live capture, snapping, grid placement, restore, and saved-layout application.")
+                try verifyLivePlacement(windowCount: 1)
+                try verifyLivePlacement(windowCount: 3)
+                print("Passed live capture, snapping, grid placement, even tiling of three windows, restore, and saved-layout application.")
                 return 0
             }
             if options.count == 2, options[0] == "--fixture-window" {
@@ -89,6 +90,25 @@ enum WindowVerification {
         let maximized = try tiled(.maximize)
         try require(maximized == display, "Maximize used a different frame from the visible display.")
 
+        for area in [display, CGRect(x: 137, y: -900, width: 711, height: 1201)] {
+            for count in 0...31 {
+                let tiles = WindowGeometry.evenTiles(count: count, in: area)
+                try require(tiles.count == count, "Unexpected number of tiles.")
+                var total: CGFloat = 0
+                for (index, tile) in tiles.enumerated() {
+                    try require(area.contains(tile) && !tile.isEmpty, "Invalid tile on display.")
+                    let size = tile.width * tile.height
+                    try require(abs(size - area.width * area.height / CGFloat(count)) <= tile.width + tile.height + 1,
+                                "Unequal tile area beyond whole-point rounding.")
+                    for other in tiles.prefix(index) {
+                        try require(tile.intersection(other).isEmpty, "Overlapping tiles.")
+                    }
+                    total += size
+                }
+                if count > 0 { try require(total == area.width * area.height, "Layout left unused space.") }
+            }
+        }
+
         let relative = WindowGeometry.relative(right, to: display)
         try require(WindowGeometry.project(relative, into: display) == right, "A saved window changed after projection.")
         let small = CGRect(x: 0, y: 25, width: 800, height: 600)
@@ -158,20 +178,32 @@ enum WindowVerification {
                                y: area.minY + (area.height * 0.21).rounded(),
                                width: (area.width * 0.38).rounded(),
                                height: (area.height * 0.43).rounded()), display: false)
+        var windows = [window]
+        if environment["WINDOW_LAYOUT_TEST_COUNT"] == "3" {
+            for index in 1...2 {
+                let extra = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .resizable],
+                                     backing: .buffered, defer: false)
+                extra.title = window.title + " " + String(index)
+                extra.setFrame(window.frame.offsetBy(dx: CGFloat(index * 30), dy: CGFloat(index * 20)), display: false)
+                extra.isReleasedWhenClosed = false
+                windows.append(extra)
+            }
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 60
         let watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             if getppid() != parent || ProcessInfo.processInfo.systemUptime > deadline { app.terminate(nil) }
         }
         defer { watchdog.invalidate() }
         DispatchQueue.main.async {
+            windows.dropFirst().forEach { $0.orderFront(nil) }
             window.makeKeyAndOrderFront(nil)
             app.activate(ignoringOtherApps: true)
         }
-        withExtendedLifetime(window) { app.run() }
+        withExtendedLifetime(windows) { app.run() }
         return 0
     }
 
-    private static func verifyLivePlacement() throws {
+    private static func verifyLivePlacement(windowCount: Int) throws {
         guard let executable = Bundle.main.executableURL, let bundleID = Bundle.main.bundleIdentifier else {
             throw VerificationFailure(message: "Run --live-test using the executable inside the built app bundle.")
         }
@@ -182,6 +214,7 @@ enum WindowVerification {
         var environment = ProcessInfo.processInfo.environment
         environment["WINDOW_LAYOUT_TEST_TOKEN"] = token
         environment["WINDOW_LAYOUT_TEST_PARENT"] = String(getpid())
+        environment["WINDOW_LAYOUT_TEST_COUNT"] = String(windowCount)
         fixture.environment = environment
         try fixture.run()
         defer {
@@ -199,20 +232,22 @@ enum WindowVerification {
             throw VerificationFailure(message: "Timed out waiting for \(description).")
         }
         // Query Quartz independently of the engine's AX reads, and accept only the
-        // single layer-zero window of the process this invocation just launched.
-        func observedFrame() -> CGRect? {
+        // layer-zero windows of the process this invocation just launched.
+        func observedFrames() -> [CGRect] {
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] ?? []
             let owned = list.filter {
                 ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
                 ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
             }
-            guard owned.count == 1, let bounds = owned[0][kCGWindowBounds as String] as? NSDictionary else { return nil }
-            return CGRect(dictionaryRepresentation: bounds)
+            return owned.compactMap {
+                guard let bounds = $0[kCGWindowBounds as String] as? NSDictionary else { return nil }
+                return CGRect(dictionaryRepresentation: bounds)
+            }
         }
         func verifyFrame(_ expected: CGRect, _ action: String) throws {
             try waitFor(action) {
-                guard let actual = observedFrame() else { return false }
+                guard let actual = observedFrames().first else { return false }
                 return abs(actual.minX - expected.minX) <= 1 && abs(actual.minY - expected.minY) <= 1 &&
                     abs(actual.width - expected.width) <= 1 && abs(actual.height - expected.height) <= 1
             }
@@ -220,15 +255,27 @@ enum WindowVerification {
         var original = [SavedWindow]()
         try waitFor("the disposable window to become accessible", seconds: 10) {
             original = engine.capture()
-            return original.count == 1 && original[0].bundleID == bundleID &&
-                original[0].title == expectedTitle && observedFrame() != nil
+            return original.count == windowCount && original.allSatisfy {
+                $0.bundleID == bundleID && $0.title.hasPrefix(expectedTitle)
+            } && observedFrames().count == windowCount
         }
-        guard let before = observedFrame(), let screen = primaryScreen() else {
+        guard let before = observedFrames().first, let screen = primaryScreen() else {
             throw VerificationFailure(message: "The disposable window or its display became unavailable.")
         }
         let visible = screen.visibleFrame
         let area = CGRect(x: visible.minX, y: CGDisplayBounds(CGMainDisplayID()).height - visible.maxY,
                           width: visible.width, height: visible.height)
+        if windowCount > 1 {
+            let result = try engine.arrangeEvenly()
+            try require(result.placed == windowCount && result.skipped == 0 && result.limited == 0,
+                        "Even tiling failed to place all fixture windows.")
+            let expected = WindowGeometry.evenTiles(count: windowCount, in: area)
+            try waitFor("even tiling") {
+                let frames = observedFrames()
+                return frames.count == expected.count && expected.allSatisfy(frames.contains)
+            }
+            return
+        }
         for position in [SnapPosition.left, .right, .maximize] {
             guard let expected = WindowGeometry.frame(for: position, in: area, current: before) else {
                 throw VerificationFailure(message: "\(position.title) did not produce an expected frame.")

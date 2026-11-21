@@ -62,6 +62,41 @@ enum WindowGeometry {
                       height: (workArea.height * fractions.3).rounded() - y)
     }
 
+    static func evenTiles(count: Int, in area: CGRect) -> [CGRect] {
+        guard count > 0, area.width > 0, area.height > 0 else { return [] }
+        // Prefer rows whose least square tile is still usable. A shorter row gets
+        // less height, so its windows occupy the same area as every other tile.
+        var bestRows = 1
+        var bestShape = CGFloat.infinity
+        for rows in 1...count {
+            let short = count / rows
+            let long = short + (count % rows == 0 ? 0 : 1)
+            func aspect(_ columns: Int) -> CGFloat {
+                let width = area.width / CGFloat(columns)
+                let height = area.height * CGFloat(columns) / CGFloat(count)
+                return max(width / height, height / width)
+            }
+            let shape = max(aspect(short), aspect(long))
+            if shape < bestShape {
+                bestRows = rows
+                bestShape = shape
+            }
+        }
+        var tiles: [CGRect] = []
+        for row in 0..<bestRows {
+            let columns = count / bestRows + (row < count % bestRows ? 1 : 0)
+            let top = (area.height * CGFloat(tiles.count) / CGFloat(count)).rounded()
+            let bottom = (area.height * CGFloat(tiles.count + columns) / CGFloat(count)).rounded()
+            for col in 0..<columns {
+                let left = (area.width * CGFloat(col) / CGFloat(columns)).rounded()
+                let right = (area.width * CGFloat(col + 1) / CGFloat(columns)).rounded()
+                tiles.append(CGRect(x: area.minX + left, y: area.minY + top,
+                                    width: right - left, height: bottom - top))
+            }
+        }
+        return tiles
+    }
+
     static func relative(_ frame: CGRect, to area: CGRect) -> CGRect {
         CGRect(x: (frame.minX-area.minX)/area.width, y: (frame.minY-area.minY)/area.height,
                width: frame.width/area.width, height: frame.height/area.height)
@@ -346,6 +381,39 @@ final class WindowEngine {
             result[bundle, default: []] += candidates(app: app, visible: frames)
         }
         return result
+    }
+
+    func arrangeEvenly() throws -> (placed: Int, limited: Int, skipped: Int) {
+        guard trusted(prompt: false) else { throw EngineError("Allow Accessibility access to arrange windows.") }
+        let monitors = Monitor.connected()
+        guard !monitors.isEmpty else { throw EngineError("No display is available.") }
+        var byDisplay = Array(repeating: [Candidate](), count: monitors.count)
+        let apps = openWindows()
+        for bundle in apps.keys.sorted() {
+            for window in apps[bundle] ?? [] {
+                if let index = Monitor.index(for: window.frame, in: monitors) {
+                    byDisplay[index].append(window)
+                }
+            }
+        }
+        var placed = 0, limited = 0, skipped = 0
+        for (index, windows) in byDisplay.enumerated() {
+            let ordered = windows.sorted {
+                ($0.frame.minY, $0.frame.minX, $0.title) < ($1.frame.minY, $1.frame.minX, $1.title)
+            }
+            let tiles = WindowGeometry.evenTiles(count: ordered.count, in: monitors[index].workArea)
+            for (window, tile) in zip(ordered, tiles) {
+                do {
+                    try move(window.element, from: window.frame, to: tile)
+                    guard let actual = frame(window.element) else { skipped += 1; continue }
+                    if abs(actual.minX - tile.minX) > 1 || abs(actual.minY - tile.minY) > 1 ||
+                        abs(actual.width - tile.width) > 1 || abs(actual.height - tile.height) > 1 {
+                        limited += 1
+                    } else { placed += 1 }
+                } catch { skipped += 1 }
+            }
+        }
+        return (placed, limited, skipped)
     }
 
     func capture() -> [SavedWindow] {

@@ -18,6 +18,8 @@ A free, standalone macOS menu bar app for arranging windows and recalling multi-
 
 A shortcut already claimed by another app may be unavailable. The menu shows the registered shortcuts. The window layout guide is available from the menu or by opening the app again in Finder.
 
+**Arrange All Windows Evenly** tiles the current desktop in one click. Each display divides its usable area among its visible, resizable windows. Minimized and full-screen windows are excluded. Some apps enforce a minimum size and may overlap their tile.
+
 ## How layouts work
 
 Window Layouts saves the selected windows’ app IDs, titles, order within each app, display IDs and relative frames in a JSON file in the user’s Application Support folder. It uses macOS Accessibility to move and resize windows. The app matches open windows by title first, then by order within the same app. Reopen the apps and documents you want before applying a layout. Capture and restore work with visible, movable, resizable standard windows on the current desktop. Unavailable windows are skipped and the result is reported.

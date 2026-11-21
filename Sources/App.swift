@@ -129,6 +129,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item("Enable Accessibility…", #selector(enableAccess(_:))))
             menu.addItem(.separator())
         }
+        menu.addItem(item("Arrange All Windows Evenly", #selector(arrangeEvenly(_:))))
+        menu.addItem(.separator())
         menu.addItem(section("Focused Window"))
         for position: SnapPosition in [.left, .right, .maximize, .restore] {
             menu.addItem(snapItem(position))
@@ -167,6 +169,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(item("Window Layout Guide…", #selector(showGuide(_:))))
         menu.addItem(item("Quit " + name, #selector(quit(_:))))
+    }
+
+    @objc private func arrangeEvenly(_ sender: Any?) {
+        guard requireAccess() else { return }
+        do {
+            let result = try engine.arrangeEvenly()
+            guard result.placed + result.limited + result.skipped > 0 else {
+                toast("No resizable windows found on this desktop.")
+                return
+            }
+            var message = "Tiled " + countText(result.placed)
+            if result.limited > 0 { message += " · " + countText(result.limited) + " constrained by the app" }
+            if result.skipped > 0 { message += " · " + String(result.skipped) + " skipped" }
+            toast(message)
+        } catch { toast(error.localizedDescription) }
     }
 
     @objc private func quit(_ sender: Any?) { NSApp.terminate(nil) }
@@ -419,7 +436,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let heading = NSTextField(labelWithString: name)
             heading.font = .systemFont(ofSize: 25, weight: .semibold)
             stack.addArrangedSubview(heading)
-            stack.addArrangedSubview(body("Use the split-window icon in the menu bar to arrange the window you’re working in.", width: width))
+            stack.addArrangedSubview(body("Choose Arrange All Windows Evenly from the split-window menu to tile your desktop. Each display gets its own layout.", width: width))
             if !unavailableShortcuts.contains("⌃⌥⌘Space") {
                 stack.addArrangedSubview(body("Open the menu from the keyboard with Control–Option–Command–Space.", width: width))
             }
