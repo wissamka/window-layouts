@@ -15,14 +15,16 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1</string>
+	<string>1.2</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAccessibilityUsageDescription</key>
 	<string>Window Layouts uses Accessibility to read window positions and move and resize the windows you choose.</string>
+	<key>NSPasteboardUsageDescription</key>
+	<string>Window Layouts remembers your last 50 copied texts and pictures so you can reuse them.</string>
 </dict>
 </plist>

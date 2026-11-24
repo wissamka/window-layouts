@@ -40,6 +40,9 @@ struct LayoutLibrary {
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let engine = WindowEngine()
     private let hotkeys = WindowHotkeys()
+    private let clipboard = ClipboardHistory()
+    private lazy var clipboardPicker = ClipboardPicker(history: clipboard, notify: { [weak self] in self?.toast($0) })
+    private var accessRefresh: Timer?
     private let grid = WindowGridPicker()
     private var library: LayoutLibrary?
     private var libraryLoadError: String?
@@ -57,7 +60,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func main() {
         let args = CommandLine.arguments
-        if args.contains(where: { ["--self-test", "--live-test", "--fixture"].contains($0) || $0.hasPrefix("--fixture-") }) {
+        if args.contains(where: { ["--self-test", "--live-test", "--clipboard-test", "--fixture"].contains($0) || $0.hasPrefix("--fixture-") }) {
             exit(WindowVerification.run(arguments: args))
         }
         let app = NSApplication.shared
@@ -78,6 +81,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.delegate = self
         statusItem.menu = menu
+        clipboard.start()
+        hotkeys.onClipboard = { [weak self] in self?.showClipboard(nil) }
         hotkeys.onGrid = { [weak self] in self?.pickRegion(nil) }
         hotkeys.onMenu = { [weak self] in self?.statusItem.button?.performClick(nil) }
         unavailableShortcuts = hotkeys.register { [weak self] position in self?.snap(position) }
@@ -130,6 +135,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
         menu.addItem(item("Arrange All Windows Evenly", #selector(arrangeEvenly(_:))))
+        let historyTitle = unavailableShortcuts.contains("⌃⇧V") ? "Clipboard History…" : "Clipboard History…   ⌃⇧V"
+        menu.addItem(item(historyTitle, #selector(showClipboard(_:))))
         menu.addItem(.separator())
         menu.addItem(section("Focused Window"))
         for position: SnapPosition in [.left, .right, .maximize, .restore] {
@@ -171,6 +178,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Quit " + name, #selector(quit(_:))))
     }
 
+    @objc private func showClipboard(_ sender: Any?) { clipboardPicker.show() }
+
     @objc private func arrangeEvenly(_ sender: Any?) {
         guard requireAccess() else { return }
         do {
@@ -203,8 +212,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func requireAccess() -> Bool {
         guard engine.trusted(prompt: false) else {
-            showGuide(nil)
-            enableAccess(nil)
+            toast("Window control needs Accessibility. Choose Enable Accessibility in the menu.")
             return false
         }
         return true
@@ -398,8 +406,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func enableAccess(_ sender: Any?) {
-        if !engine.trusted(prompt: true),
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        guard !engine.trusted(prompt: false) else { refreshAccess(); return }
+        if !UserDefaults.standard.bool(forKey: "requestedAccessibilityForSignedBuild") {
+            UserDefaults.standard.set(true, forKey: "requestedAccessibilityForSignedBuild")
+            _ = engine.trusted(prompt: true)
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
         refreshAccess()
@@ -407,7 +419,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshAccess() {
         let granted = engine.trusted(prompt: false)
-        permissionLabel?.stringValue = granted ? "Accessibility access is enabled." : "Allow Accessibility access to move windows."
+        permissionLabel?.stringValue = granted ? "Accessibility access is enabled." : "For window control, enable the copy in " + Bundle.main.bundleURL.deletingLastPathComponent().path + ". If an older copy is already enabled, remove its entry and add this app."
         permissionButton?.isHidden = granted
     }
 
@@ -445,6 +457,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stack.addArrangedSubview(subheading)
             stack.setCustomSpacing(4, after: subheading)
             stack.addArrangedSubview(body("Arrange your windows, then choose Save Current Layout. Click its name in the menu to place those windows again.", width: width))
+            let openHistory = NSButton(title: "Open Clipboard History", target: self, action: #selector(showClipboard(_:)))
+            if !unavailableShortcuts.contains("⌃⇧V") {
+                openHistory.keyEquivalent = "v"
+                openHistory.keyEquivalentModifierMask = [.control, .shift]
+                openHistory.toolTip = "Control–Shift–V"
+            }
+            stack.addArrangedSubview(openHistory)
             let label = body("", width: width)
             permissionLabel = label
             stack.addArrangedSubview(label)
@@ -466,6 +485,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guide = panel
         }
         refreshAccess()
+        accessRefresh?.invalidate()
+        accessRefresh = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self, self.guide?.isVisible == true else { timer.invalidate(); return }
+            self.refreshAccess()
+        }
         guide?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

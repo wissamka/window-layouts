@@ -6,12 +6,21 @@ final class WindowHotkeys {
         case snap(SnapPosition)
         case grid
         case menu
+        case clipboard
     }
 
     private struct Binding {
         let key: Int
         let legend: String
         let action: Action
+        var modifiers: UInt32 {
+            if case .clipboard = action { return UInt32(controlKey | shiftKey) }
+            return UInt32(controlKey | optionKey | cmdKey)
+        }
+        var label: String {
+            if case .clipboard = action { return "⌃⇧V" }
+            return "⌃⌥⌘" + legend
+        }
     }
 
     private static let signature: OSType = 0x574C4159 // WLAY
@@ -21,8 +30,10 @@ final class WindowHotkeys {
         Binding(key: kVK_UpArrow, legend: "↑", action: .snap(.maximize)),
         Binding(key: kVK_DownArrow, legend: "↓", action: .snap(.restore)),
         Binding(key: kVK_ANSI_G, legend: "G", action: .grid),
-        Binding(key: kVK_Space, legend: "Space", action: .menu)
+        Binding(key: kVK_Space, legend: "Space", action: .menu),
+        Binding(key: kVK_ANSI_V, legend: "V", action: .clipboard)
     ]
+    var onClipboard: (() -> Void)?
     var onGrid: (() -> Void)?
     var onMenu: (() -> Void)?
     private var onSnap: ((SnapPosition) -> Void)?
@@ -58,18 +69,19 @@ final class WindowHotkeys {
             case .snap(let position): manager.onSnap?(position)
             case .grid: manager.onGrid?()
             case .menu: manager.onMenu?()
+            case .clipboard: manager.onClipboard?()
             }
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
-        guard result == noErr else { return Self.bindings.map { "⌃⌥⌘" + $0.legend } }
+        guard result == noErr else { return Self.bindings.map { $0.label } }
         var unavailable = [String]()
         for (index, binding) in Self.bindings.enumerated() {
             var ref: EventHotKeyRef?
             let id = EventHotKeyID(signature: Self.signature, id: UInt32(index))
-            let status = RegisterEventHotKey(UInt32(binding.key), UInt32(controlKey | optionKey | cmdKey),
+            let status = RegisterEventHotKey(UInt32(binding.key), binding.modifiers,
                                              id, GetApplicationEventTarget(), 0, &ref)
             if status == noErr, let ref { registrations.append(ref) }
-            else { unavailable.append("⌃⌥⌘" + binding.legend) }
+            else { unavailable.append(binding.label) }
         }
         return unavailable
     }

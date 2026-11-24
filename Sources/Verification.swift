@@ -10,6 +10,11 @@ enum WindowVerification {
     static func run(arguments: [String]) -> Int32 {
         do {
             let options = Array(arguments.dropFirst())
+            if options == ["--clipboard-test"] {
+                try verifyClipboard()
+                print("Passed clipboard retention, restart, text and image restore, private markers, and clear.")
+                return 0
+            }
             if options == ["--live-test"] {
                 guard AXIsProcessTrusted() else {
                     print("Live verification skipped. Accessibility access is required; no test window was opened.")
@@ -42,6 +47,48 @@ enum WindowVerification {
         _ message: @autoclosure () -> String
     ) throws {
         guard condition() else { throw VerificationFailure(message: message()) }
+    }
+
+    private static func verifyClipboard() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try ClipStore(directory: dir)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        for i in 0..<51 {
+            board.clearContents()
+            board.setString("Sample " + String(i), forType: .string)
+            guard let item = ClipPayload.read(board) else { throw VerificationFailure(message: "Text read failed.") }
+            try store.add(item)
+        }
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8,
+                                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        bitmap.bitmapData?.initialize(repeating: 0xaa, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+        let png = bitmap.representation(using: .png, properties: [:])!
+        board.clearContents()
+        board.setData(png, forType: .png)
+        guard let picture = ClipPayload.read(board), picture.thumbnail != nil else {
+            throw VerificationFailure(message: "PNG preview failed.")
+        }
+        try store.add(picture)
+        let reloaded = try ClipStore(directory: dir)
+        try require(reloaded.entries.count == 50 && reloaded.entries.last?.caption == "Sample 2", "FIFO limit or restart failed.")
+        let textRestored = try reloaded.restore(reloaded.entries[1].id, to: board)
+        try require(textRestored && board.string(forType: .string) == "Sample 50", "Text restore failed.")
+        let imageRestored = try reloaded.restore(reloaded.entries[0].id, to: board)
+        try require(imageRestored && board.data(forType: .png) == png, "Image bytes changed.")
+        try require(board.data(forType: .tiff) != nil, "Image compatibility representation missing.")
+        try require(ClipPayload.read(board) == nil, "Restored item recorded twice.")
+        for marker in ClipPayload.privateTypes {
+            board.clearContents()
+            board.setString("Private test fixture", forType: .string)
+            board.setString("", forType: NSPasteboard.PasteboardType(marker))
+            try require(ClipPayload.read(board) == nil, "Recorded concealed or transient item.")
+        }
+        try reloaded.replace([])
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        try require(remaining == ["history.json"], "Cleared or expired payloads remained on disk.")
     }
 
     private static func verifyGeometry() throws {
@@ -189,6 +236,12 @@ enum WindowVerification {
                 windows.append(extra)
             }
         }
+        // Keep the disposable windows visible while the desktop switches to the fixture app.
+        for fixtureWindow in windows {
+            fixtureWindow.tabbingMode = .disallowed
+            fixtureWindow.animationBehavior = .none
+            fixtureWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 60
         let watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             if getppid() != parent || ProcessInfo.processInfo.systemUptime > deadline { app.terminate(nil) }
@@ -268,7 +321,7 @@ enum WindowVerification {
         if windowCount > 1 {
             let result = try engine.arrangeEvenly()
             try require(result.placed == windowCount && result.skipped == 0 && result.limited == 0,
-                        "Even tiling failed to place all fixture windows.")
+                        "Even tiling reported \(result.placed) placed, \(result.skipped) skipped and \(result.limited) constrained.")
             let expected = WindowGeometry.evenTiles(count: windowCount, in: area)
             try waitFor("even tiling") {
                 let frames = observedFrames()
