@@ -86,10 +86,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkeys.onGrid = { [weak self] in self?.pickRegion(nil) }
         hotkeys.onMenu = { [weak self] in self?.statusItem.button?.performClick(nil) }
         unavailableShortcuts = hotkeys.register { [weak self] position in self?.snap(position) }
-        if !UserDefaults.standard.bool(forKey: "hasSeenWelcome") {
-            UserDefaults.standard.set(true, forKey: "hasSeenWelcome")
-            showGuide(nil)
-        }
+        showGuide(nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -477,6 +474,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let panel = NSPanel(contentRect: .zero, styleMask: [.titled, .closable, .utilityWindow],
                                 backing: .buffered, defer: false)
             panel.title = "Window Layout Guide"
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             panel.isReleasedWhenClosed = false
             panel.hidesOnDeactivate = false
             panel.contentView = stack
@@ -490,8 +488,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, self.guide?.isVisible == true else { timer.invalidate(); return }
             self.refreshAccess()
         }
-        guide?.makeKeyAndOrderFront(nil)
+        NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if guide?.isMiniaturized == true { guide?.deminiaturize(nil) }
+        guide?.makeKeyAndOrderFront(nil)
     }
 
     private func toast(_ text: String) {
