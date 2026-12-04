@@ -67,6 +67,16 @@ enum WindowVerification {
         bitmap.bitmapData?.initialize(repeating: 0xaa, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
         let png = bitmap.representation(using: .png, properties: [:])!
         board.clearContents()
+        let tiff = bitmap.representation(using: .tiff, properties: [:])!
+        for (type, data, expectedType) in [(NSPasteboard.PasteboardType.tiff, tiff, NSPasteboard.PasteboardType.tiff),
+                                          (NSPasteboard.PasteboardType("image/png"), png, .png)] {
+            board.clearContents()
+            board.setString("Alternative text", forType: .string)
+            board.setData(data, forType: type)
+            guard let clip = ClipPayload.read(board), clip.type == expectedType, clip.thumbnail != nil,
+                  clip.data == data else { throw VerificationFailure(message: "Clipped picture capture failed.") }
+        }
+        board.clearContents()
         board.setData(png, forType: .png)
         guard let picture = ClipPayload.read(board), picture.thumbnail != nil else {
             throw VerificationFailure(message: "PNG preview failed.")

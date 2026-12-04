@@ -23,8 +23,11 @@ struct ClipPayload {
         let types = board.types ?? []
         guard !types.contains(restored),
               !types.contains(where: { privateTypes.contains($0.rawValue) }) else { return nil }
-        for type in types where UTType(type.rawValue)?.conforms(to: .image) == true {
-            if let data = board.data(forType: type), let photo = image(data, type: type) { return photo }
+        for type in types {
+            // Clipping tools can publish image MIME types as well as native pasteboard identifiers.
+            let format = type.rawValue.hasPrefix("image/") ? UTType(mimeType: type.rawValue) : UTType(type.rawValue)
+            if let format, format.conforms(to: .image), let data = board.data(forType: type),
+               let photo = image(data, type: NSPasteboard.PasteboardType(format.identifier)) { return photo }
         }
         if types.contains(.fileURL), let items = board.pasteboardItems, items.count == 1,
            let path = items[0].string(forType: .fileURL), let url = URL(string: path), url.isFileURL,

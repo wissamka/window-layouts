@@ -132,7 +132,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
         menu.addItem(item("Arrange All Windows Evenly", #selector(arrangeEvenly(_:))))
-        let historyTitle = unavailableShortcuts.contains("⌃⇧V") ? "Clipboard History…" : "Clipboard History…   ⌃⇧V"
+        let historyTitle = unavailableShortcuts.contains("⇧⌘V") ? "Clipboard History…" : "Clipboard History…   ⇧⌘V"
         menu.addItem(item(historyTitle, #selector(showClipboard(_:))))
         menu.addItem(.separator())
         menu.addItem(section("Focused Window"))
@@ -455,10 +455,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stack.setCustomSpacing(4, after: subheading)
             stack.addArrangedSubview(body("Arrange your windows, then choose Save Current Layout. Click its name in the menu to place those windows again.", width: width))
             let openHistory = NSButton(title: "Open Clipboard History", target: self, action: #selector(showClipboard(_:)))
-            if !unavailableShortcuts.contains("⌃⇧V") {
+            if !unavailableShortcuts.contains("⇧⌘V") {
                 openHistory.keyEquivalent = "v"
-                openHistory.keyEquivalentModifierMask = [.control, .shift]
-                openHistory.toolTip = "Control–Shift–V"
+                openHistory.keyEquivalentModifierMask = [.command, .shift]
+                openHistory.toolTip = "Command–Shift–V"
             }
             stack.addArrangedSubview(openHistory)
             let label = body("", width: width)

@@ -22,7 +22,9 @@ A shortcut already claimed by another app may be unavailable. The menu shows the
 
 ## Clipboard history
 
-While Window Layouts is running, copied text and pictures are saved locally. Press **Control + Shift + V** to open the most recent 50 items, newest first. Use the arrow keys and Return, or double-click an item. With Accessibility enabled, the selection pastes into the app you were using. Otherwise press Command + V to paste it. The menu also opens the history if another app has claimed the shortcut.
+While Window Layouts is running, copied text and pictures are saved locally. Press **Command + Shift + V** to open the most recent 50 items, newest first. Use the arrow keys and Return, or double-click an item. With Accessibility enabled, the selection pastes into the app you were using. Otherwise press Command + V to paste it. The menu also opens the history if another app has claimed the shortcut.
+
+To clip part of your screen directly to history, press **Control + Shift + Command + 4** and drag over the area. The copied picture appears with a thumbnail.
 
 History survives restarts. Full-size images and text stay in the app’s Clipboard folder under Application Support. **Clear History…** removes the saved entries. Clipboard items marked concealed or transient by the source app are skipped. If macOS asks about reading the clipboard, allow ongoing access for background recording.
 

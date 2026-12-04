@@ -14,11 +14,11 @@ final class WindowHotkeys {
         let legend: String
         let action: Action
         var modifiers: UInt32 {
-            if case .clipboard = action { return UInt32(controlKey | shiftKey) }
+            if case .clipboard = action { return UInt32(cmdKey | shiftKey) }
             return UInt32(controlKey | optionKey | cmdKey)
         }
         var label: String {
-            if case .clipboard = action { return "⌃⇧V" }
+            if case .clipboard = action { return "⇧⌘V" }
             return "⌃⌥⌘" + legend
         }
     }
