@@ -339,6 +339,15 @@ enum WindowVerification {
             }
             return
         }
+        for (arrow, position): (SnapPosition, SnapPosition) in [
+            (.bottom, .bottom), (.right, .bottomRight), (.top, .topRight), (.left, .topLeft), (.bottom, .bottomLeft)
+        ] {
+            try engine.snap(arrow, directional: true)
+            guard let expected = WindowGeometry.frame(for: position, in: area, current: before) else {
+                throw VerificationFailure(message: "Missing frame for \(position.title).")
+            }
+            try verifyFrame(expected, position.title)
+        }
         for position in [SnapPosition.left, .right, .maximize] {
             guard let expected = WindowGeometry.frame(for: position, in: area, current: before) else {
                 throw VerificationFailure(message: "\(position.title) did not produce an expected frame.")

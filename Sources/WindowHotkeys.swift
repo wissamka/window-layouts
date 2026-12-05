@@ -27,8 +27,8 @@ final class WindowHotkeys {
     private static let bindings: [Binding] = [
         Binding(key: kVK_LeftArrow, legend: "←", action: .snap(.left)),
         Binding(key: kVK_RightArrow, legend: "→", action: .snap(.right)),
-        Binding(key: kVK_UpArrow, legend: "↑", action: .snap(.maximize)),
-        Binding(key: kVK_DownArrow, legend: "↓", action: .snap(.restore)),
+        Binding(key: kVK_UpArrow, legend: "↑", action: .snap(.top)),
+        Binding(key: kVK_DownArrow, legend: "↓", action: .snap(.bottom)),
         Binding(key: kVK_ANSI_G, legend: "G", action: .grid),
         Binding(key: kVK_Space, legend: "Space", action: .menu),
         Binding(key: kVK_ANSI_V, legend: "V", action: .clipboard)

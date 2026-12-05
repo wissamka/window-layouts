@@ -11,10 +11,11 @@ A free, standalone macOS menu bar app for arranging windows and recalling multi-
 | Hold Control + Option + Command, then press | Action |
 | --- | --- |
 | ← or → | Left half or right half |
-| ↑ | Maximize |
-| ↓ | Restore the focused window’s previous frame |
+| ↑ or ↓ | Top half or bottom half |
 | G | Choose a grid region |
 | Space | Open the menu, including saved layouts |
+
+Press a perpendicular arrow while holding the modifiers to snap into a corner. For example, press **←** then **↓** for the bottom-left quarter. The menu offers direct placement in any half as well as **Maximize** and **Restore**.
 
 A shortcut already claimed by another app may be unavailable. The menu shows the registered shortcuts. The window layout guide is available from the menu or by opening the app again in Finder.
 

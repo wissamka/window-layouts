@@ -85,7 +85,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkeys.onClipboard = { [weak self] in self?.showClipboard(nil) }
         hotkeys.onGrid = { [weak self] in self?.pickRegion(nil) }
         hotkeys.onMenu = { [weak self] in self?.statusItem.button?.performClick(nil) }
-        unavailableShortcuts = hotkeys.register { [weak self] position in self?.snap(position) }
+        unavailableShortcuts = hotkeys.register { [weak self] position in self?.snap(position, directional: true) }
         showGuide(nil)
     }
 
@@ -136,11 +136,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item(historyTitle, #selector(showClipboard(_:))))
         menu.addItem(.separator())
         menu.addItem(section("Focused Window"))
-        for position: SnapPosition in [.left, .right, .maximize, .restore] {
+        for position: SnapPosition in [.left, .right, .top, .bottom, .maximize, .restore] {
             menu.addItem(snapItem(position))
         }
         let otherGroups: [[SnapPosition]] = [
-            [.top, .bottom], [.topLeft, .topRight, .bottomLeft, .bottomRight],
+            [.topLeft, .topRight, .bottomLeft, .bottomRight],
             [.leftThird, .centerThird, .rightThird, .leftTwoThirds, .rightTwoThirds],
             [.center, .previousDisplay, .nextDisplay]
         ]
@@ -215,9 +215,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func snap(_ position: SnapPosition) {
+    private func snap(_ position: SnapPosition, directional: Bool = false) {
         guard requireAccess() else { return }
-        do { try engine.snap(position) } catch { toast(error.localizedDescription) }
+        do { try engine.snap(position, directional: directional) } catch { toast(error.localizedDescription) }
     }
 
     private func countText(_ count: Int) -> String { "\(count) window" + (count == 1 ? "" : "s") }

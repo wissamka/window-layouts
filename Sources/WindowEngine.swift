@@ -32,6 +32,26 @@ enum SnapPosition: String, CaseIterable {
 
 // All geometry here uses Accessibility coordinates: the origin is at the top left.
 enum WindowGeometry {
+    static func directionalPosition(for arrow: SnapPosition, in area: CGRect, current: CGRect) -> SnapPosition {
+        let positions: [SnapPosition] = [.left, .right, .top, .bottom, .topLeft, .topRight, .bottomLeft, .bottomRight]
+        let snapped = positions.first { position in
+            guard let tile = frame(for: position, in: area, current: current) else { return false }
+            return abs(current.minX - tile.minX) <= 1 && abs(current.minY - tile.minY) <= 1 &&
+                abs(current.width - tile.width) <= 1 && abs(current.height - tile.height) <= 1
+        }
+        switch (arrow, snapped) {
+        case (.left, .top), (.left, .topLeft), (.left, .topRight): return .topLeft
+        case (.left, .bottom), (.left, .bottomLeft), (.left, .bottomRight): return .bottomLeft
+        case (.right, .top), (.right, .topLeft), (.right, .topRight): return .topRight
+        case (.right, .bottom), (.right, .bottomLeft), (.right, .bottomRight): return .bottomRight
+        case (.top, .left), (.top, .topLeft), (.top, .bottomLeft): return .topLeft
+        case (.top, .right), (.top, .topRight), (.top, .bottomRight): return .topRight
+        case (.bottom, .left), (.bottom, .topLeft), (.bottom, .bottomLeft): return .bottomLeft
+        case (.bottom, .right), (.bottom, .topRight), (.bottom, .bottomRight): return .bottomRight
+        default: return arrow
+        }
+    }
+
     static func frame(for position: SnapPosition, in workArea: CGRect, current: CGRect) -> CGRect? {
         let fractions: (CGFloat, CGFloat, CGFloat, CGFloat)
         switch position {
@@ -289,7 +309,7 @@ final class WindowEngine {
         if previousFrames.count > 200 { previousFrames.removeFirst() }
     }
 
-    func snap(_ position: SnapPosition) throws {
+    func snap(_ position: SnapPosition, directional: Bool = false) throws {
         guard trusted(prompt: false) else { throw EngineError("Allow Accessibility access in System Settings to arrange windows.") }
         let window = try focusedWindow()
         guard let current = frame(window) else { throw EngineError("The focused window has no readable frame.") }
@@ -304,7 +324,10 @@ final class WindowEngine {
         let monitors = Monitor.connected()
         guard let index = Monitor.index(for: current, in: monitors) else { throw EngineError("No display is available.") }
         let area = monitors[index].workArea
-        if let target = WindowGeometry.frame(for: position, in: area, current: current) {
+        let resolved = directional
+            ? WindowGeometry.directionalPosition(for: position, in: area, current: current)
+            : position
+        if let target = WindowGeometry.frame(for: resolved, in: area, current: current) {
             try move(window, from: current, to: target)
         } else {
             guard monitors.count > 1 else { throw EngineError("Connect a second display to use this command.") }
