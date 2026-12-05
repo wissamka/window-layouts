@@ -22,7 +22,8 @@ enum WindowVerification {
                 }
                 try verifyLivePlacement(windowCount: 1)
                 try verifyLivePlacement(windowCount: 3)
-                print("Passed live capture, snapping, grid placement, even tiling of three windows, restore, and saved-layout application.")
+                try verifyLivePlacement(windowCount: 1, constrained: true)
+                print("Passed live capture, all snap positions and arrow transitions, constrained resize rollback, grid placement, even tiling of three windows, restore, and saved-layout application.")
                 return 0
             }
             if options.count == 2, options[0] == "--fixture-window" {
@@ -48,6 +49,20 @@ enum WindowVerification {
     ) throws {
         guard condition() else { throw VerificationFailure(message: message()) }
     }
+
+    private static let arrows: [SnapPosition] = [.left, .right, .top, .bottom]
+    // Outcomes are in left, right, up, down order for each starting placement.
+    private static let arrowCases: [(start: SnapPosition, expected: [SnapPosition])] = [
+        (.maximize, [.left, .right, .top, .bottom]),
+        (.left, [.left, .right, .topLeft, .bottomLeft]),
+        (.right, [.left, .right, .topRight, .bottomRight]),
+        (.top, [.topLeft, .topRight, .top, .bottom]),
+        (.bottom, [.bottomLeft, .bottomRight, .top, .bottom]),
+        (.topLeft, [.topLeft, .topRight, .topLeft, .bottomLeft]),
+        (.topRight, [.topLeft, .topRight, .topRight, .bottomRight]),
+        (.bottomLeft, [.bottomLeft, .bottomRight, .topLeft, .bottomLeft]),
+        (.bottomRight, [.bottomLeft, .bottomRight, .topRight, .bottomRight])
+    ]
 
     private static func verifyClipboard() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -148,6 +163,8 @@ enum WindowVerification {
         try require(maximized == display, "Maximize used a different frame from the visible display.")
 
         for area in [display, CGRect(x: 137, y: -900, width: 711, height: 1201)] {
+            try verifyArrowGeometry(in: area)
+            try verifyResizeGeometry(in: area)
             for count in 0...31 {
                 let tiles = WindowGeometry.evenTiles(count: count, in: area)
                 try require(tiles.count == count, "Unexpected number of tiles.")
@@ -174,6 +191,42 @@ enum WindowVerification {
         try require(WindowGeometry.project(CGRect(x: -1, y: -2, width: 3, height: 4), into: small) == small,
                     "An oversized off-screen layout was not brought into view.")
         try require(WindowGeometry.project(.zero, into: small) == nil, "An empty saved frame was accepted.")
+    }
+
+    private static func verifyArrowGeometry(in area: CGRect) throws {
+        let floating = CGRect(x: area.minX + 72, y: area.minY + 95,
+                              width: area.width * 0.41, height: area.height * 0.61)
+        for arrow in arrows {
+            try require(WindowGeometry.directionalPosition(for: arrow, in: area, current: floating) == arrow,
+                        "Arrow \(arrow.title) did not select its half from a floating window.")
+        }
+        for (start, expected) in arrowCases {
+            guard let frame = WindowGeometry.frame(for: start, in: area, current: floating) else {
+                throw VerificationFailure(message: "No starting frame for \(start.title).")
+            }
+            // A one-point discrepancy from AX or the window server should preserve the snap state.
+            for current in [frame, frame.offsetBy(dx: 1, dy: -1)] {
+                for (arrow, destination) in zip(arrows, expected) {
+                    let actual = WindowGeometry.directionalPosition(for: arrow, in: area, current: current)
+                    try require(actual == destination,
+                                "\(start.title) plus \(arrow.title) resolved to \(actual.title), expected \(destination.title).")
+                }
+            }
+        }
+    }
+
+    private static func verifyResizeGeometry(in area: CGRect) throws {
+        let flushRight = CGRect(x: area.maxX - 250, y: area.minY + 50, width: 250, height: 200)
+        guard let target = WindowGeometry.frame(for: .right, in: area, current: flushRight) else {
+            throw VerificationFailure(message: "No target frame for the right-edge resize test.")
+        }
+        let staged = WindowGeometry.resizeOrigin(from: flushRight, to: target, in: area)
+        try require(staged.x == target.minX && staged.y == target.minY &&
+                    area.contains(CGRect(origin: staged, size: target.size)),
+                    "Growing from the right edge did not leave room for the target rectangle.")
+        let room = CGRect(origin: area.origin, size: flushRight.size)
+        try require(WindowGeometry.resizeOrigin(from: room, to: target, in: area) == room.origin,
+                    "A window with room to resize should stay at its current origin until after resizing.")
     }
 
     private static func verifyPersistence() throws {
@@ -231,10 +284,16 @@ enum WindowVerification {
                               backing: .buffered, defer: false)
         window.title = "Window Layouts verification " + token
         window.isReleasedWhenClosed = false
+        let constrained = environment["WINDOW_LAYOUT_TEST_CONSTRAINED"] == "1"
+        if constrained {
+            window.minSize = CGSize(width: (area.width * 0.62).rounded(), height: 0)
+        }
+        // In the constrained case height already matches the target, so a refused
+        // width change would otherwise look like a successful move to the right.
         window.setFrame(CGRect(x: area.minX + (area.width * 0.18).rounded(),
-                               y: area.minY + (area.height * 0.21).rounded(),
-                               width: (area.width * 0.38).rounded(),
-                               height: (area.height * 0.43).rounded()), display: false)
+                               y: constrained ? area.minY : area.minY + (area.height * 0.21).rounded(),
+                               width: (area.width * (constrained ? 0.62 : 0.38)).rounded(),
+                               height: constrained ? area.height : (area.height * 0.43).rounded()), display: false)
         var windows = [window]
         if environment["WINDOW_LAYOUT_TEST_COUNT"] == "3" {
             for index in 1...2 {
@@ -266,7 +325,7 @@ enum WindowVerification {
         return 0
     }
 
-    private static func verifyLivePlacement(windowCount: Int) throws {
+    private static func verifyLivePlacement(windowCount: Int, constrained: Bool = false) throws {
         guard let executable = Bundle.main.executableURL, let bundleID = Bundle.main.bundleIdentifier else {
             throw VerificationFailure(message: "Run --live-test using the executable inside the built app bundle.")
         }
@@ -278,6 +337,7 @@ enum WindowVerification {
         environment["WINDOW_LAYOUT_TEST_TOKEN"] = token
         environment["WINDOW_LAYOUT_TEST_PARENT"] = String(getpid())
         environment["WINDOW_LAYOUT_TEST_COUNT"] = String(windowCount)
+        environment["WINDOW_LAYOUT_TEST_CONSTRAINED"] = constrained ? "1" : "0"
         fixture.environment = environment
         try fixture.run()
         defer {
@@ -309,10 +369,16 @@ enum WindowVerification {
             }
         }
         func verifyFrame(_ expected: CGRect, _ action: String) throws {
-            try waitFor(action) {
-                guard let actual = observedFrames().first else { return false }
-                return abs(actual.minX - expected.minX) <= 1 && abs(actual.minY - expected.minY) <= 1 &&
-                    abs(actual.width - expected.width) <= 1 && abs(actual.height - expected.height) <= 1
+            var actual: CGRect?
+            do {
+                try waitFor(action) {
+                    actual = observedFrames().first
+                    guard let actual else { return false }
+                    return abs(actual.minX - expected.minX) <= 1 && abs(actual.minY - expected.minY) <= 1 &&
+                        abs(actual.width - expected.width) <= 1 && abs(actual.height - expected.height) <= 1
+                }
+            } catch {
+                throw VerificationFailure(message: "\(action) expected \(expected), observed \(String(describing: actual)). \(error.localizedDescription)")
             }
         }
         var original = [SavedWindow]()
@@ -339,22 +405,56 @@ enum WindowVerification {
             }
             return
         }
-        for (arrow, position): (SnapPosition, SnapPosition) in [
-            (.bottom, .bottom), (.right, .bottomRight), (.top, .topRight), (.left, .topLeft), (.bottom, .bottomLeft)
-        ] {
-            try engine.snap(arrow, directional: true)
+        func expectedFrame(_ position: SnapPosition) throws -> CGRect {
             guard let expected = WindowGeometry.frame(for: position, in: area, current: before) else {
                 throw VerificationFailure(message: "Missing frame for \(position.title).")
             }
-            try verifyFrame(expected, position.title)
+            return expected
         }
-        for position in [SnapPosition.left, .right, .maximize] {
-            guard let expected = WindowGeometry.frame(for: position, in: area, current: before) else {
-                throw VerificationFailure(message: "\(position.title) did not produce an expected frame.")
+        if constrained {
+            try engine.snap(.leftTwoThirds)
+            try verifyFrame(try expectedFrame(.leftTwoThirds), "A snap larger than the minimum size")
+            try engine.snap(.restore)
+            try verifyFrame(before, "Restore before testing a refused resize")
+            let outcome = Result { try engine.snap(.right, directional: true) }
+            if case .success = outcome {
+                throw VerificationFailure(message: "Right snap reported success on a window too wide to fit.")
             }
-            try engine.snap(position)
-            try verifyFrame(expected, position.title)
+            try verifyFrame(before, "Refused right snap preserved the original size and position")
+            return
         }
+        let rightHalf = try expectedFrame(.right)
+        try require(abs(before.width - rightHalf.width) > 1 && abs(before.height - rightHalf.height) > 1 &&
+                    abs(before.minX - rightHalf.minX) > 1, "Right snap fixture needs to change both size and position.")
+        try engine.snap(.right, directional: true)
+        try verifyFrame(rightHalf, "Right arrow resized and moved the floating window")
+        try engine.snap(.restore)
+        try verifyFrame(before, "Restore after right snap")
+
+        let directPositions = arrowCases.map(\.start) + [
+            .leftThird, .centerThird, .rightThird, .leftTwoThirds, .rightTwoThirds
+        ]
+        for position in directPositions {
+            try engine.snap(position)
+            try verifyFrame(try expectedFrame(position), "Direct \(position.title)")
+        }
+        for (start, expected) in arrowCases {
+            for (arrow, destination) in zip(arrows, expected) {
+                try engine.snap(start)
+                try verifyFrame(try expectedFrame(start), "Start at \(start.title)")
+                try engine.snap(arrow, directional: true)
+                try verifyFrame(try expectedFrame(destination),
+                                "\(start.title) plus \(arrow.title) arrow to \(destination.title)")
+            }
+        }
+        let secondRestore = engine.apply(original)
+        try require(secondRestore.applied == 1 && secondRestore.skipped == 0, "The fixture failed to return to its floating frame.")
+        try verifyFrame(before, "Reset the fixture to its floating frame")
+        try engine.snap(.center)
+        try verifyFrame(try expectedFrame(.center), "Center preserved the fixture size")
+        try engine.snap(.maximize)
+        try verifyFrame(area, "Maximize before the grid test")
+
         let region = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
         try engine.snapRegion(region)
         guard let expectedRegion = WindowGeometry.project(region, into: area) else {

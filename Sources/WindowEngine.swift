@@ -32,12 +32,32 @@ enum SnapPosition: String, CaseIterable {
 
 // All geometry here uses Accessibility coordinates: the origin is at the top left.
 enum WindowGeometry {
+    static func matches(_ frame: CGRect, _ target: CGRect) -> Bool {
+        abs(frame.minX - target.minX) <= 1 && abs(frame.minY - target.minY) <= 1 &&
+            sizesMatch(frame.size, target.size)
+    }
+
+    static func sizesMatch(_ size: CGSize, _ target: CGSize) -> Bool {
+        abs(size.width - target.width) <= 1 && abs(size.height - target.height) <= 1
+    }
+
+    static func resizeOrigin(from current: CGRect, to target: CGRect, in area: CGRect) -> CGPoint {
+        if area.contains(CGRect(origin: current.origin, size: target.size)) {
+            return current.origin
+        }
+        // Start the resize where there is room for both frames. A right-edge move
+        // before resizing can leave insufficient space for apps that enforce screen bounds.
+        let rightmost = area.maxX - max(current.width, target.width)
+        let bottommost = area.maxY - max(current.height, target.height)
+        return CGPoint(x: max(area.minX, min(rightmost, target.minX)),
+                       y: max(area.minY, min(bottommost, target.minY)))
+    }
+
     static func directionalPosition(for arrow: SnapPosition, in area: CGRect, current: CGRect) -> SnapPosition {
         let positions: [SnapPosition] = [.left, .right, .top, .bottom, .topLeft, .topRight, .bottomLeft, .bottomRight]
         let snapped = positions.first { position in
             guard let tile = frame(for: position, in: area, current: current) else { return false }
-            return abs(current.minX - tile.minX) <= 1 && abs(current.minY - tile.minY) <= 1 &&
-                abs(current.width - tile.width) <= 1 && abs(current.height - tile.height) <= 1
+            return matches(current, tile)
         }
         switch (arrow, snapped) {
         case (.left, .top), (.left, .topLeft), (.left, .topRight): return .topLeft
@@ -280,9 +300,11 @@ final class WindowEngine {
 
     private func forget(_ window: AXUIElement) { previousFrames.removeAll { CFEqual($0.window, window) } }
 
-    private func move(_ window: AXUIElement, from before: CGRect, to target: CGRect) throws {
-        if before == target { return }
-        let resize = before.size != target.size
+    @discardableResult
+    private func move(_ window: AXUIElement, from before: CGRect, to target: CGRect, in monitors: [Monitor],
+                      requireExact: Bool = false) throws -> CGRect {
+        if WindowGeometry.matches(before, target) { return before }
+        let resize = !WindowGeometry.sizesMatch(before.size, target.size)
         guard settable(window, kAXPositionAttribute), !resize || settable(window, kAXSizeAttribute) else {
             throw EngineError("This application does not allow that window to move or resize.")
         }
@@ -296,44 +318,62 @@ final class WindowEngine {
             guard let boxed = AXValueCreate(.cgSize, &size) else { return .illegalArgument }
             return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, boxed)
         }
-        // Move to the destination display before sizing, then re-anchor after the app constrains its size.
-        guard writePoint(target.origin) == .success else { throw EngineError("The application could not move this window.") }
-        if (resize && writeSize(target.size) != .success) || writePoint(target.origin) != .success {
-            _ = writePoint(before.origin)
-            if resize { _ = writeSize(before.size) }
-            _ = writePoint(before.origin)
-            throw EngineError("The application could not apply this window size or position.")
+        func place(from current: CGRect, to desired: CGRect) -> Bool {
+            if !WindowGeometry.sizesMatch(current.size, desired.size) {
+                let area = Monitor.index(for: desired, in: monitors).map { monitors[$0].workArea }
+                let staging = area.map { WindowGeometry.resizeOrigin(from: current, to: desired, in: $0) } ?? current.origin
+                if staging != current.origin && writePoint(staging) != .success { return false }
+                guard writeSize(desired.size) == .success else { return false }
+            }
+            return writePoint(desired.origin) == .success
+        }
+
+        var actual = before
+        var accepted = false
+        for _ in 0..<2 {
+            accepted = place(from: actual, to: target)
+            guard let observed = frame(window) else { accepted = false; break }
+            actual = observed
+            if WindowGeometry.matches(actual, target) { accepted = true; break }
+        }
+        let exact = WindowGeometry.matches(actual, target)
+        let movedWithoutResizing = !exact && resize && WindowGeometry.sizesMatch(before.size, actual.size)
+        if !accepted || movedWithoutResizing || (requireExact && !exact) {
+            _ = place(from: frame(window) ?? actual, to: before)
+            throw EngineError(resize ? "This app couldn’t resize the window to fit that position."
+                                     : "This app couldn’t move the window to that position.")
         }
         forget(window)
         previousFrames.append((window, before))
         if previousFrames.count > 200 { previousFrames.removeFirst() }
+        return actual
     }
 
     func snap(_ position: SnapPosition, directional: Bool = false) throws {
         guard trusted(prompt: false) else { throw EngineError("Allow Accessibility access in System Settings to arrange windows.") }
         let window = try focusedWindow()
         guard let current = frame(window) else { throw EngineError("The focused window has no readable frame.") }
+        let monitors = Monitor.connected()
         if position == .restore {
             guard let saved = previousFrames.last(where: { CFEqual($0.window, window) }) else {
                 throw EngineError("There is no previous position for this window.")
             }
-            try move(window, from: current, to: saved.frame)
+            try move(window, from: current, to: saved.frame, in: monitors, requireExact: true)
             forget(window)
             return
         }
-        let monitors = Monitor.connected()
         guard let index = Monitor.index(for: current, in: monitors) else { throw EngineError("No display is available.") }
         let area = monitors[index].workArea
         let resolved = directional
             ? WindowGeometry.directionalPosition(for: position, in: area, current: current)
             : position
         if let target = WindowGeometry.frame(for: resolved, in: area, current: current) {
-            try move(window, from: current, to: target)
+            try move(window, from: current, to: target, in: monitors, requireExact: true)
         } else {
             guard monitors.count > 1 else { throw EngineError("Connect a second display to use this command.") }
             let next = (index + monitors.count + (position == .nextDisplay ? 1 : -1)) % monitors.count
             if let target = WindowGeometry.project(WindowGeometry.relative(current, to: area), into: monitors[next].workArea) {
-                try move(window, from: current, to: target)
+                try move(window, from: current, to: target, in: monitors, requireExact: true)
             }
         }
     }
@@ -348,7 +388,7 @@ final class WindowEngine {
               let target = WindowGeometry.project(region, into: monitors[index].workArea) else {
             throw EngineError("Select a region inside the display.")
         }
-        try move(window, from: current, to: target)
+        try move(window, from: current, to: target, in: monitors, requireExact: true)
     }
 
     private struct Candidate {
@@ -427,12 +467,9 @@ final class WindowEngine {
             let tiles = WindowGeometry.evenTiles(count: ordered.count, in: monitors[index].workArea)
             for (window, tile) in zip(ordered, tiles) {
                 do {
-                    try move(window.element, from: window.frame, to: tile)
-                    guard let actual = frame(window.element) else { skipped += 1; continue }
-                    if abs(actual.minX - tile.minX) > 1 || abs(actual.minY - tile.minY) > 1 ||
-                        abs(actual.width - tile.width) > 1 || abs(actual.height - tile.height) > 1 {
-                        limited += 1
-                    } else { placed += 1 }
+                    let actual = try move(window.element, from: window.frame, to: tile, in: monitors)
+                    if WindowGeometry.matches(actual, tile) { placed += 1 }
+                    else { limited += 1 }
                 } catch { skipped += 1 }
             }
         }
@@ -474,7 +511,7 @@ final class WindowEngine {
                 guard let monitor = monitors.first(where: { $0.id == saved.displayID }) ?? monitors.first(where: \.primary),
                       let target = WindowGeometry.project(saved.relativeFrame, into: monitor.workArea) else { continue }
                 do {
-                    try move(candidates[j].element, from: candidates[j].frame, to: target)
+                    try move(candidates[j].element, from: candidates[j].frame, to: target, in: monitors)
                     applied += 1
                 } catch { continue }
             }
